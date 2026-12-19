@@ -85,6 +85,7 @@ function attachSmoothWheel(container, ch, getCount = null) {
     if (!rawDx && !rawDy) return;
     e.preventDefault();
     e.stopPropagation();
+    try { ch.__dragGlideCancel?.(); } catch (err) { /* ignore */ }
 
     const ts = ch.timeScale();
     let lr = null;
@@ -126,6 +127,97 @@ function attachSmoothWheel(container, ch, getCount = null) {
   // A new drag takes over immediately; stop any wheel glide in progress.
   container.addEventListener('mousedown', cancel, true);
   container.addEventListener('touchstart', cancel, { capture: true, passive: true });
+}
+
+// Small mouse-drag glide. The native kinetic scroll is on/off only, so this
+// adds about 20% of the old glide strength as a soft coast after a flick.
+function attachSmoothDrag(container, ch, getCount = null) {
+  const DECAY = 0.997;              // same decay as the old glide
+  const LN_DECAY = Math.log(DECAY); // negative
+  const STRENGTH = 0.2;             // 20% of the old glide
+  const MAX_GLIDE_PX = 80;
+  const MIN_SPEED = 0.25;           // pixels per ms
+  let drag = null, glide = null, raf = 0;
+
+  const cancel = () => { glide = null; if (raf) { cancelAnimationFrame(raf); raf = 0; } };
+  ch.__dragGlideCancel = cancel;
+
+  const tick = (now) => {
+    raf = 0;
+    if (!glide) return;
+    const t = Math.max(0, now - glide.t0);
+    let px, done = false;
+    if (t >= glide.dur) { px = glide.totalPx; done = true; }
+    else px = glide.speedPx * (Math.pow(DECAY, t) - 1) / LN_DECAY;
+    const shift = -(px / glide.pw) * glide.bars;
+    try { ch.timeScale().setVisibleLogicalRange({ from: glide.from + shift, to: glide.to + shift }); }
+    catch (e) { cancel(); return; }
+    if (done) { glide = null; return; }
+    raf = requestAnimationFrame(tick);
+  };
+
+  const canStart = (e) => {
+    if (e.button !== 0 || currentDrawTool) return false;
+    const t = e.target;
+    if (t && t.closest && t.closest('button, input, textarea, select, a, [contenteditable="true"], [data-sid], [data-k], .dt-toolbar, #editToolbar, .pane-chrome, .pane-ind-menu, .tr-plus, .tr-menu, #priceResetBtn, #priceResetBtn2, #goToLatestBtn')) return false;
+    let ps = null;
+    try { ps = ch.paneSize(); } catch (err) { /* ignore */ }
+    if (!ps || !(ps.width > 0) || !(ps.height > 0)) return false;
+    const r = container.getBoundingClientRect();
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    return x >= 0 && x <= ps.width && y >= 0 && y <= ps.height;
+  };
+
+  container.addEventListener('mousedown', (e) => {
+    cancel();
+    if (!canStart(e)) return;
+    drag = { samples: [{ x: e.clientX, t: performance.now() }], count: getCount ? getCount() : 0 };
+  }, true);
+
+  window.addEventListener('mousemove', (e) => {
+    if (!drag) return;
+    if (!(e.buttons & 1)) { drag = null; return; }
+    const last = drag.samples[drag.samples.length - 1];
+    if (e.clientX === last.x) return;
+    drag.samples.push({ x: e.clientX, t: performance.now() });
+    if (drag.samples.length > 4) drag.samples.shift();
+  }, true);
+
+  const release = () => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    const s = d.samples;
+    if (s.length < 2) return;
+    const now = performance.now();
+    if (now - s[s.length - 1].t > 50) return; // paused before release: no coast
+    if (getCount && d.count !== getCount()) return;
+    let num = 0, den = 0, sign = 0;
+    for (let i = s.length - 1; i > 0; i--) {
+      const a = s[i], b = s[i - 1], dt = a.t - b.t, dx = a.x - b.x;
+      if (dt <= 0 || !dx) continue;
+      const v = dx / dt;
+      if (!sign) sign = Math.sign(v);
+      else if (Math.sign(v) !== sign) break;
+      num += Math.abs(dx) * v; den += Math.abs(dx);
+    }
+    if (!den) return;
+    const speed = num / den; // pixels per ms
+    if (Math.abs(speed) < MIN_SPEED) return;
+    let ps, lr;
+    try { ps = ch.paneSize(); lr = ch.timeScale().getVisibleLogicalRange(); } catch (err) { return; }
+    if (!ps || !lr || !(ps.width > 0) || !isFinite(lr.from) || !isFinite(lr.to) || lr.to <= lr.from) return;
+    let totalPx = speed * STRENGTH / (-LN_DECAY); // 20% of the old glide distance
+    totalPx = Math.sign(totalPx) * Math.min(Math.abs(totalPx), MAX_GLIDE_PX);
+    if (Math.abs(totalPx) < 2) return;
+    const dur = Math.max(120, Math.log(0.75 / Math.abs(totalPx)) / LN_DECAY);
+    glide = {
+      from: lr.from, to: lr.to, bars: lr.to - lr.from, pw: ps.width,
+      speedPx: -totalPx * LN_DECAY, totalPx, t0: now, dur
+    };
+    raf = requestAnimationFrame(tick);
+  };
+  window.addEventListener('mouseup', (e) => { if (e.button === 0) release(); }, true);
+  window.addEventListener('blur', () => { drag = null; cancel(); });
 }
 
 const chartContainer = document.getElementById('chart');
@@ -408,6 +500,7 @@ function createPane2() {
     if (rb) rb.style.background = 'transparent';
   });
   attachSmoothWheel(container, ch, () => (pane2 ? pane2.displayLen : 0));
+  attachSmoothDrag(container, ch, () => (pane2 ? pane2.displayLen : 0));
 
   pane2 = {
     id: 1,
@@ -700,6 +793,7 @@ function pane2Truncate(data, endT) {
 function pane2ApplyTf(tf, opts = {}) {
   if (!pane2) return;
   try { pane2.chart.__smoothWheelCancel?.(); } catch (e) { /* ignore */ }
+  try { pane2.chart.__dragGlideCancel?.(); } catch (e) { /* ignore */ }
   const preserve = opts.preserveScale !== false;
   const snap = preserve ? pane2CaptureView() : null;
   pane2.currentTimeframe = tf;
@@ -1149,7 +1243,7 @@ async function saveToDB(candles, tf) {
     const store = tx.objectStore(STORE_NAME);
     store.put(candles, 'rawCandles');
     store.put(tf, 'currentTf');
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => { forgetIdbSizes('rawCandles', 'currentTf'); resolve(); };
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -1160,7 +1254,7 @@ async function saveCurrentTfToDB(tf) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     tx.objectStore(STORE_NAME).put(tf, 'currentTf');
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => { forgetIdbSizes('currentTf'); resolve(); };
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -1170,7 +1264,7 @@ async function savePane2RawToDB(candles) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     tx.objectStore(STORE_NAME).put(candles || [], 'pane2Raw');
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => { forgetIdbSizes('pane2Raw'); resolve(); };
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -1204,9 +1298,66 @@ async function clearDB() {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     tx.objectStore(STORE_NAME).clear();
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => { _idbKeyBytes.clear(); resolve(); };
     tx.onerror = () => reject(tx.error);
   });
+}
+
+// ---- Clear cache menu: approximate bytes stored in IndexedDB ----
+const _idbKeyBytes = new Map(); // key -> last measured size in bytes
+const _CANDLE_SIZE_KEYS = ['rawCandles', 'replayTimestamp', 'symbol'];
+function forgetIdbSizes(...keys) {
+  if (!keys.length) _idbKeyBytes.clear();
+  else keys.forEach(k => _idbKeyBytes.delete(k));
+}
+function idbValueBytes(value) {
+  if (value === undefined) return 0;
+  try {
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    return text == null ? 0 : new Blob([text]).size;
+  } catch (e) { return 0; }
+}
+async function getIdbStorageSizes() {
+  const db = await openDB();
+  const keys = await new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readonly');
+    const req = tx.objectStore(STORE_NAME).getAllKeys();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+  const present = new Set(keys.map(String));
+  for (const k of [..._idbKeyBytes.keys()]) if (!present.has(k)) _idbKeyBytes.delete(k);
+  const missing = keys.filter(k => !_idbKeyBytes.has(String(k)));
+  if (missing.length) {
+    const vals = await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const st = tx.objectStore(STORE_NAME);
+      const out = {};
+      missing.forEach((k) => {
+        const req = st.get(k);
+        req.onsuccess = () => { out[String(k)] = req.result; };
+      });
+      tx.oncomplete = () => resolve(out);
+      tx.onerror = () => reject(tx.error);
+    });
+    missing.forEach((k) => {
+      const name = String(k);
+      _idbKeyBytes.set(name, Object.prototype.hasOwnProperty.call(vals, name) ? idbValueBytes(vals[name]) : 0);
+    });
+  }
+  let all = 0, candles = 0;
+  _idbKeyBytes.forEach((bytes, key) => {
+    all += bytes;
+    if (_CANDLE_SIZE_KEYS.includes(key)) candles += bytes;
+  });
+  return { candles, all };
+}
+function formatStorageSize(bytes) {
+  const n = Math.max(0, Math.round(Number(bytes) || 0));
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
 // Drawings, tool styles and the replay position are auto-saved (debounced) whenever they change.
@@ -1253,7 +1404,10 @@ async function persistNow() {
           pane2ReplayTs: p2src.replayTimestamp
         };
       }
-      tx.oncomplete = () => resolve();
+      tx.oncomplete = () => {
+        forgetIdbSizes('drawings', 'toolStyles', 'replayTimestamp', 'nextShapeId', 'posSize', 'symbol', 'pane2Drawings', 'pane2Tf', 'pane2Symbol', 'pane2ReplayTs');
+        resolve();
+      };
       tx.onerror = () => reject(tx.error);
     });
   } catch (err) { console.error('Failed to save state:', err); }
@@ -1679,6 +1833,7 @@ function scheduleIndicatorSync(delayMs = 0) {
 
 function applyTimeframe(tf, skipZoom = false, preserveView = false) {
   try { chart.__smoothWheelCancel?.(); } catch (e) { /* ignore */ }
+  try { chart.__dragGlideCancel?.(); } catch (e) { /* ignore */ }
   const prevView = preserveView && !skipZoom ? captureView() : null;
   capturePriceScaleState();
   const wasManual = priceScaleManual;
@@ -1904,28 +2059,60 @@ function stepReplay(steps) {
     }
     displayLen = shownData.length;
   } else {
-    // Higher TF forward: aggregate into forming bucket and flush each completed candle
-    let next = null;
-    for (let i = cur + 1; i <= targetIdx; i++) {
-      const raw = rawCandles[i];
-      const rawTime = getComparableTime(raw.time);
-      const bucketTime = getSessionAlignedKey(rawTime, currentTimeframe);
-      const last = shownData[shownData.length - 1];
-      const lastTime = last ? getComparableTime(last.time) : null;
-      if (last && lastTime === getComparableTime(bucketTime)) {
-        if (raw.high > last.high) last.high = raw.high;
-        if (raw.low < last.low) last.low = raw.low;
-        last.close = raw.close;
-        last.volume = (last.volume || 0) + (raw.volume || 0);
-        next = last;
-      } else {
-        if (next) candleSeries.update(next);
-        next = { time: bucketTime, open: raw.open, high: raw.high, low: raw.low, close: raw.close, volume: raw.volume || 0 };
-        shownData.push(next);
-        appendCtCache(shownData, bucketTime);
+    // Higher TF forward fast path: the target is always the last 1m bar of its
+    // timeframe bucket, so completed candles can come from the full timeframe
+    // cache instead of re-scanning every raw 1m bar.
+    let applied = false;
+    const startIdx = shownData.length - 1;
+    const targetKey = getSessionAlignedKey(getComparableTime(rawCandles[targetIdx].time), currentTimeframe);
+    const targetTime = getComparableTime(targetKey);
+    const lastShownTime = startIdx >= 0 ? getComparableTime(shownData[startIdx].time) : null;
+    let full = currentDataCache && currentDataCache.length ? currentDataCache : null;
+    if (!full) { try { full = resample(rawCandles, currentTimeframe, true); } catch (e) { full = null; } }
+    if (full && full.length && startIdx >= 0 && lastShownTime != null && targetTime >= lastShownTime) {
+      let lo = 0, hi = full.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (getComparableTime(full[mid].time) < targetTime) lo = mid + 1;
+        else hi = mid;
+      }
+      const ti = lo;
+      if (ti < full.length && getComparableTime(full[ti].time) === targetTime &&
+          startIdx <= ti && getComparableTime(full[startIdx].time) === lastShownTime) {
+        for (let j = startIdx; j <= ti; j++) {
+          const c = full[j];
+          const bar = { time: c.time, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume || 0 };
+          shownData[j] = bar;
+          if (j > startIdx) appendCtCache(shownData, getComparableTime(bar.time));
+          candleSeries.update(bar);
+        }
+        applied = true;
       }
     }
-    if (next) candleSeries.update(next);
+    if (!applied) {
+      // Fallback: aggregate into forming bucket and flush each completed candle
+      let next = null;
+      for (let i = cur + 1; i <= targetIdx; i++) {
+        const raw = rawCandles[i];
+        const rawTime = getComparableTime(raw.time);
+        const bucketTime = getSessionAlignedKey(rawTime, currentTimeframe);
+        const last = shownData[shownData.length - 1];
+        const lastTime = last ? getComparableTime(last.time) : null;
+        if (last && lastTime === getComparableTime(bucketTime)) {
+          if (raw.high > last.high) last.high = raw.high;
+          if (raw.low < last.low) last.low = raw.low;
+          last.close = raw.close;
+          last.volume = (last.volume || 0) + (raw.volume || 0);
+          next = last;
+        } else {
+          if (next) candleSeries.update(next);
+          next = { time: bucketTime, open: raw.open, high: raw.high, low: raw.low, close: raw.close, volume: raw.volume || 0 };
+          shownData.push(next);
+          appendCtCache(shownData, bucketTime);
+        }
+      }
+      if (next) candleSeries.update(next);
+    }
     displayLen = shownData.length;
   }
 
@@ -3960,7 +4147,7 @@ function renderPosition(s, g, c, selected) {
   const trk = getTracker(s);
   const closed = !!(trk && trk.outcome);
 
-  // Base TP / SL boxes — constant opacity (no path boost on whole zones)
+  // Base TP / SL zones: normal color before the price reaches entry.
   const baseOp = s.profitOpacity != null ? s.profitOpacity : 0.2;
   const baseStop = s.stopOpacity != null ? s.stopOpacity : 0.2;
   hit(mk('rect', { x: x1, y: Math.min(entryY, tpY), width: w, height: Math.abs(tpY - entryY), fill: rgba(s.profitColor, baseOp) }, g), s);
@@ -3985,7 +4172,7 @@ function renderPosition(s, g, c, selected) {
       const pathH = Math.max(1, bot - top);
       const inProfit = long ? (trk.lastPrice >= entry) : (trk.lastPrice <= entry);
       const pathColor = inProfit ? s.profitColor : s.stopColor;
-      const pathOp = closed ? 0.32 : 0.30;
+      const pathOp = 0.05; // +5% opacity on the tracked part only
       mk('rect', {
         x: hx1, y: top, width: Math.max(2, hx2 - hx1), height: pathH,
         fill: rgba(pathColor, pathOp)
@@ -4474,6 +4661,7 @@ chart.subscribeClick((param) => {
 // Shift + wheel scrolls the price scale up / down. Double-click the axis to reset to auto.
 attachPriceScaleWheel(chartContainer, chart, candleSeries, markPriceScaleManual);
 attachSmoothWheel(chartContainer, chart, () => displayLen);
+attachSmoothDrag(chartContainer, chart, () => displayLen);
 
 // Dragging the right price axis → manual mode
 chartContainer.addEventListener('mousedown', (e) => {
@@ -6010,7 +6198,7 @@ async function deleteCandlesFromDB() {
     const tx = db.transaction(STORE_NAME, 'readwrite');
     const st = tx.objectStore(STORE_NAME);
     st.delete('rawCandles'); st.delete('replayTimestamp'); st.delete('symbol');
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => { forgetIdbSizes('rawCandles', 'replayTimestamp', 'symbol'); resolve(); };
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -6037,7 +6225,30 @@ async function clearCandleData() {
 }
 (function setupClearMenu() {
   const btn = document.getElementById('clearCacheBtn'), menu = document.getElementById('clearMenu');
-  btn.addEventListener('click', (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; });
+  const candleBtn = menu.querySelector('[data-clear="candles"]');
+  const allBtn = menu.querySelector('[data-clear="all"]');
+  let sizeReq = 0;
+  const setLabel = (b, text) => {
+    if (!b) return;
+    let n = b.firstChild;
+    while (n && n.nodeType !== 3) n = n.nextSibling;
+    if (!n) return;
+    n.textContent = b.querySelector('span') ? text + ' ' : text;
+  };
+  const refreshSizes = async () => {
+    const req = ++sizeReq;
+    try {
+      const s = await getIdbStorageSizes();
+      if (req !== sizeReq) return;
+      setLabel(candleBtn, `Clear candle data only (${formatStorageSize(s.candles)})`);
+      setLabel(allBtn, `Clear all data (${formatStorageSize(s.all)})`);
+    } catch (e) { /* keep plain labels */ }
+  };
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    menu.hidden = !menu.hidden;
+    if (!menu.hidden) refreshSizes();
+  });
   menu.addEventListener('click', (e) => {
     const b = e.target.closest('[data-clear]');
     if (!b) return;
@@ -6475,7 +6686,6 @@ function trRender() {
     mk('line', { x1: x0, y1: y, x2: ps.w, y2: y, stroke: color, 'stroke-width': 1, 'stroke-dasharray': dashed ? '6 4' : null }, lines);
     if (k) mk('line', { x1: x0, y1: y, x2: ps.w, y2: y, stroke: 'transparent', 'stroke-width': 10, class: 'tr-hit', 'data-k': k, 'data-id': id, 'data-o': owner }, lines);
   };
-  const zone = (y1, y2, x0, color) => mk('rect', { x: x0, y: Math.min(y1, y2), width: Math.max(0, ps.w - x0), height: Math.abs(y2 - y1), fill: color }, lines);
   const clampX = (x, w) => Math.min(Math.max(x, 8), Math.max(8, ps.w - w - 8));
 
   // draws one entry (open trade or pending order) with its TP / SL
@@ -6487,9 +6697,6 @@ function trRender() {
     if (isTrade) { const ex = timeToX(o.t); x0 = Math.min(Math.max(ex == null || !isFinite(ex) ? 0 : ex, 0), ps.w); }
     const dir = long ? 1 : -1, money = (p) => (p - entry) * dir * o.qty * o.pv;
     const col = isTrade ? '#2962ff' : (long ? '#2962ff' : '#f23645');
-    const yt = o.tp != null ? Y(o.tp) : null, ys = o.sl != null ? Y(o.sl) : null;
-    if (yt !== null) zone(y, yt, x0, 'rgba(8,153,129,0.09)');
-    if (ys !== null) zone(y, ys, x0, 'rgba(242,54,69,0.09)');
     line(y, x0, col, !isTrade, isTrade ? null : 'order', o.id, owner);
     if (isTrade) line(y, x0, col, false, 'bracket', o.id, owner); // grab the entry line and drag up / down to place TP / SL
     const cx = isTrade ? x0 + 10 : Math.round(ps.w * 0.12);
@@ -6801,7 +7008,8 @@ function trLoop(now) {
       const lr = chart.timeScale().getVisibleLogicalRange();
       const lb = trLastBar();
       const sig = [lr ? lr.from : '', lr ? lr.to : '', trVer, lb ? lb.c : '', currentTimeframe,
-        chartContainer.clientWidth, openAfter].join('|');
+        chartContainer.clientWidth, openAfter,
+        candleSeries.priceToCoordinate(0), candleSeries.priceToCoordinate(1000)].join('|');
       if (sig !== trSig) { trSig = sig; trRender(); }
     }
     if (tr.execs.length && tr.showMarkers !== false) trUpdateMarkers();
