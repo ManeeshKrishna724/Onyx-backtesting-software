@@ -1,6 +1,133 @@
 import { createChart, CandlestickSeries, LineSeries, HistogramSeries, ColorType, createSeriesMarkers } from 'lightweight-charts';
 
 // ========== CHART SETUP ==========
+// Creating an Intl.DateTimeFormat is expensive. The chart asks for formatted
+// axis labels on every pan/zoom frame, so build each formatter once and reuse it.
+const _chartDtfCache = new Map();
+function chartDtf(key, opts) {
+  let f = _chartDtfCache.get(key);
+  if (!f) { f = new Intl.DateTimeFormat('en-US', opts); _chartDtfCache.set(key, f); }
+  return f;
+}
+const _chartFullTimeOpts = {
+  timeZone: 'America/New_York', year: 'numeric', month: 'short', day: 'numeric',
+  hour: 'numeric', minute: '2-digit', hour12: true
+};
+const _chartTickOpts = [
+  { timeZone: 'America/New_York', year: 'numeric' },
+  { timeZone: 'America/New_York', month: 'short' },
+  { timeZone: 'America/New_York', month: 'short', day: 'numeric' },
+  { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit', hour12: true }
+];
+function formatChartFullTime(time) {
+  if (typeof time === 'string') return time;
+  return chartDtf('full', _chartFullTimeOpts).format(new Date(time * 1000));
+}
+function formatChartTick(time, tickMarkType) {
+  if (typeof time === 'string') return time;
+  const t = tickMarkType >= 0 && tickMarkType <= 3 ? tickMarkType : 3;
+  return chartDtf('tick' + t, _chartTickOpts[t]).format(new Date(time * 1000));
+}
+
+// Resize updates are coalesced to one per frame and skipped when the size did not change.
+function observeChartSize(container, ch) {
+  let lastW = -1, lastH = -1, raf = 0;
+  const apply = () => {
+    raf = 0;
+    const r = container.getBoundingClientRect();
+    const w = Math.round(r.width), h = Math.round(r.height);
+    if (w <= 0 || h <= 0 || (w === lastW && h === lastH)) return;
+    lastW = w; lastH = h;
+    ch.applyOptions({ width: w, height: h });
+  };
+  new ResizeObserver(() => { if (!raf) raf = requestAnimationFrame(apply); }).observe(container);
+}
+
+// Smooth wheel zoom / scroll. The native wheel handler applies each event as a
+// hard jump; this eases the visible range toward the wheel target every frame.
+function attachSmoothWheel(container, ch, getCount = null) {
+  let state = null, raf = 0;
+  const cancel = () => { state = null; if (raf) { cancelAnimationFrame(raf); raf = 0; } };
+  ch.__smoothWheelCancel = cancel;
+
+  const tick = () => {
+    raf = 0;
+    if (!state) return;
+    let lr = null;
+    try { lr = ch.timeScale().getVisibleLogicalRange(); } catch (e) { /* ignore */ }
+    if (!lr || !isFinite(lr.from) || !isFinite(lr.to)) { cancel(); return; }
+    const from = lr.from + (state.targetFrom - lr.from) * 0.3;
+    const to = lr.to + (state.targetTo - lr.to) * 0.3;
+    if (Math.abs(from - state.targetFrom) < 0.01 && Math.abs(to - state.targetTo) < 0.01) {
+      try { ch.timeScale().setVisibleLogicalRange({ from: state.targetFrom, to: state.targetTo }); } catch (e) { /* ignore */ }
+      cancel();
+      return;
+    }
+    try { ch.timeScale().setVisibleLogicalRange({ from, to }); } catch (e) { cancel(); return; }
+    raf = requestAnimationFrame(tick);
+  };
+
+  container.addEventListener('wheel', (e) => {
+    if (e.ctrlKey && e.metaKey) return; // leave browser-level shortcuts alone
+    let pw = 0, ph = 0;
+    try { const ps = ch.paneSize(); pw = ps.width; ph = ps.height; } catch (err) { /* fallback below */ }
+    if (!(pw > 0) || !(ph > 0)) {
+      const r = container.getBoundingClientRect();
+      try { pw = r.width - (ch.priceScale('right').width() || 56); ph = r.height - (ch.timeScale().height() || 26); } catch (err) { return; }
+    }
+    const rect = container.getBoundingClientRect();
+    const localX = e.clientX - rect.left, localY = e.clientY - rect.top;
+    if (localX > pw) return; // right price axis has its own wheel handler
+    if (!(pw > 0) || !(ph > 0) || localX < 0 || localY < 0) return;
+
+    const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 400 : 1;
+    const rawDx = (e.deltaX || 0) * unit, rawDy = (e.deltaY || 0) * unit;
+    if (!rawDx && !rawDy) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const ts = ch.timeScale();
+    let lr = null;
+    try { lr = ts.getVisibleLogicalRange(); } catch (err) { /* ignore */ }
+    if (!lr || !isFinite(lr.from) || !isFinite(lr.to) || lr.to <= lr.from) return;
+
+    const now = performance.now();
+    const count = getCount ? getCount() : 0;
+    if (!state || state.count !== count || now - state.lastWheel > 200) {
+      state = { targetFrom: lr.from, targetTo: lr.to, count, lastWheel: now };
+    }
+    state.lastWheel = now;
+
+    const x = Math.min(Math.max(localX, 0), pw);
+    const width = state.targetTo - state.targetFrom;
+    const dx = Math.max(-300, Math.min(300, rawDx));
+    const dy = Math.max(-300, Math.min(300, rawDy));
+
+    if (e.shiftKey || Math.abs(dx) > Math.abs(dy)) {
+      // Horizontal scroll: positive delta moves the view toward newer candles.
+      const d = e.shiftKey ? dy : dx;
+      const shift = (d / pw) * width;
+      state.targetFrom += shift;
+      state.targetTo += shift;
+    } else {
+      // Zoom around the candle under the pointer, like the native chart wheel.
+      const anchor = lr.from + (x / pw) * (lr.to - lr.from);
+      const frac = x / pw;
+      const factor = Math.exp(dy * 0.0015);
+      const minBars = Math.max(8, pw / 50);
+      const maxBars = Math.max(60, pw / 0.5);
+      const newWidth = Math.min(maxBars, Math.max(minBars, width * factor));
+      state.targetFrom = anchor - frac * newWidth;
+      state.targetTo = anchor + (1 - frac) * newWidth;
+    }
+    if (!raf) raf = requestAnimationFrame(tick);
+  }, { passive: false, capture: true });
+
+  // A new drag takes over immediately; stop any wheel glide in progress.
+  container.addEventListener('mousedown', cancel, true);
+  container.addEventListener('touchstart', cancel, { capture: true, passive: true });
+}
+
 const chartContainer = document.getElementById('chart');
 const chart = createChart(chartContainer, {
   layout: { background: { color: '#131722' }, textColor: '#d1d4dc', attributionLogo: false },
@@ -8,44 +135,22 @@ const chart = createChart(chartContainer, {
   crosshair: { mode: 0 },
   rightPriceScale: { borderColor: '#2a2e39' },
   handleScale: {
-    mouseWheel: true, pinch: true,
+    mouseWheel: false, pinch: true,
     axisPressedMouseMove: { time: true, price: true },
     axisDoubleClickReset: { time: true, price: true }
   },
   handleScroll: {
-    mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true
+    mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true
   },
-  // Light kinetic scroll (not as floaty as full momentum)
+  // Kinetic glide after a mouse or touch drag.
   kineticScroll: { mouse: false, touch: true },
-  localization: {
-    timeFormatter: (time) => {
-      if (typeof time === 'string') return time;
-      return new Intl.DateTimeFormat('en-US', {
-        timeZone: 'America/New_York', year: 'numeric', month: 'short', day: 'numeric',
-        hour: 'numeric', minute: '2-digit', hour12: true
-      }).format(new Date(time * 1000));
-    }
-  },
+  localization: { timeFormatter: formatChartFullTime },
   timeScale: {
     borderColor: '#2a2e39', timeVisible: true, secondsVisible: false,
-    tickMarkFormatter: (time, tickMarkType) => {
-      if (typeof time === 'string') return time;
-      const d = new Date(time * 1000);
-      const opts = { timeZone: 'America/New_York' };
-      if (tickMarkType === 0) { opts.year = 'numeric'; } 
-      else if (tickMarkType === 1) { opts.month = 'short'; } 
-      else if (tickMarkType === 2) { opts.month = 'short'; opts.day = 'numeric'; } 
-      else { opts.hour = 'numeric'; opts.minute = '2-digit'; opts.hour12 = true; }
-      return new Intl.DateTimeFormat('en-US', opts).format(d);
-    }
+    tickMarkFormatter: formatChartTick
   },
 });
-
-new ResizeObserver(entries => {
-  if (entries.length === 0 || !entries[0].contentRect) return;
-  const { width, height } = entries[0].contentRect;
-  chart.applyOptions({ width, height });
-}).observe(chartContainer);
+observeChartSize(chartContainer, chart);
 
 const candleSeries = chart.addSeries(CandlestickSeries, {
   upColor: '#26a69a', downColor: '#ef5350', borderVisible: false,
@@ -277,33 +382,16 @@ function createPane2() {
     crosshair: { mode: 0 },
     rightPriceScale: { borderColor: '#2a2e39' },
     handleScale: {
-      mouseWheel: true, pinch: true,
+      mouseWheel: false, pinch: true,
       axisPressedMouseMove: { time: true, price: true },
       axisDoubleClickReset: { time: true, price: true }
     },
-    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+    handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
     kineticScroll: { mouse: false, touch: true },
-    localization: {
-      timeFormatter: (time) => {
-        if (typeof time === 'string') return time;
-        return new Intl.DateTimeFormat('en-US', {
-          timeZone: 'America/New_York', year: 'numeric', month: 'short', day: 'numeric',
-          hour: 'numeric', minute: '2-digit', hour12: true
-        }).format(new Date(time * 1000));
-      }
-    },
+    localization: { timeFormatter: formatChartFullTime },
     timeScale: {
       borderColor: '#2a2e39', timeVisible: true, secondsVisible: false,
-      tickMarkFormatter: (time, tickMarkType) => {
-        if (typeof time === 'string') return time;
-        const d = new Date(time * 1000);
-        const opts = { timeZone: 'America/New_York' };
-        if (tickMarkType === 0) opts.year = 'numeric';
-        else if (tickMarkType === 1) opts.month = 'short';
-        else if (tickMarkType === 2) { opts.month = 'short'; opts.day = 'numeric'; }
-        else { opts.hour = 'numeric'; opts.minute = '2-digit'; opts.hour12 = true; }
-        return new Intl.DateTimeFormat('en-US', opts).format(d);
-      }
+      tickMarkFormatter: formatChartTick
     },
   });
   const series = ch.addSeries(CandlestickSeries, {
@@ -312,17 +400,14 @@ function createPane2() {
   });
   try { applyChartSettingsTo(ch, series, chartCfg); } catch (e) { /* primary apply still works */ }
   const svg = makeSvgOverlay(container);
-  new ResizeObserver(entries => {
-    if (!entries.length || !entries[0].contentRect) return;
-    const { width, height } = entries[0].contentRect;
-    ch.applyOptions({ width, height });
-  }).observe(container);
+  observeChartSize(container, ch);
 
   // Price-scale zoom/scroll on Chart 2 (exact mirror of Chart 1)
   attachPriceScaleWheel(container, ch, series, () => {
     const rb = document.getElementById('priceResetBtn2');
     if (rb) rb.style.background = 'transparent';
   });
+  attachSmoothWheel(container, ch, () => (pane2 ? pane2.displayLen : 0));
 
   pane2 = {
     id: 1,
@@ -614,6 +699,7 @@ function pane2Truncate(data, endT) {
 }
 function pane2ApplyTf(tf, opts = {}) {
   if (!pane2) return;
+  try { pane2.chart.__smoothWheelCancel?.(); } catch (e) { /* ignore */ }
   const preserve = opts.preserveScale !== false;
   const snap = preserve ? pane2CaptureView() : null;
   pane2.currentTimeframe = tf;
@@ -1592,6 +1678,7 @@ function scheduleIndicatorSync(delayMs = 0) {
 }
 
 function applyTimeframe(tf, skipZoom = false, preserveView = false) {
+  try { chart.__smoothWheelCancel?.(); } catch (e) { /* ignore */ }
   const prevView = preserveView && !skipZoom ? captureView() : null;
   capturePriceScaleState();
   const wasManual = priceScaleManual;
@@ -1712,6 +1799,20 @@ document.getElementById('btn-select-bar').addEventListener('click', function() {
   chartContainer.style.cursor = selectingBarMode ? 'crosshair' : 'default';
 });
 
+// Last raw 1m index that belongs to the same timeframe bucket as startIdx.
+// Binary search keeps 1D/1W skips fast even when one bucket has thousands of 1m bars.
+function lastRawInBucket(startIdx, tf) {
+  const raw = rawCandles;
+  const key = getSessionAlignedKey(getComparableTime(raw[startIdx].time), tf);
+  let lo = startIdx + 1, hi = raw.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (getSessionAlignedKey(getComparableTime(raw[mid].time), tf) === key) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
 function stepReplay(steps) {
   if (replayTimestamp === null || !rawCandles.length || !steps) return;
 
@@ -1737,16 +1838,15 @@ function stepReplay(steps) {
     // First click completes the candle currently being formed. Only a click
     // made while already at that candle's final raw bar advances to the next
     // timeframe candle. Additional steps then complete subsequent candles.
-    let bucket = getSessionAlignedKey(getComparableTime(rawCandles[cur].time), currentTimeframe);
+    const bucket = getSessionAlignedKey(getComparableTime(rawCandles[cur].time), currentTimeframe);
+    let nextIdx = cur + 1;
     let lastInBucket = cur;
-    let i = cur + 1;
 
     // Find the final available 1m candle in the current timeframe bucket.
-    while (i < rawCandles.length) {
-      const nextBucket = getSessionAlignedKey(getComparableTime(rawCandles[i].time), currentTimeframe);
-      if (nextBucket !== bucket) break;
-      lastInBucket = i;
-      i++;
+    if (nextIdx < rawCandles.length &&
+        getSessionAlignedKey(getComparableTime(rawCandles[nextIdx].time), currentTimeframe) === bucket) {
+      lastInBucket = lastRawInBucket(cur, currentTimeframe);
+      nextIdx = lastInBucket + 1;
     }
 
     let remaining = steps;
@@ -1760,16 +1860,9 @@ function stepReplay(steps) {
     }
 
     // Complete one subsequent timeframe candle for each remaining step.
-    while (remaining > 0 && i < rawCandles.length) {
-      bucket = getSessionAlignedKey(getComparableTime(rawCandles[i].time), currentTimeframe);
-      targetIdx = i;
-      i++;
-      while (i < rawCandles.length) {
-        const nextBucket = getSessionAlignedKey(getComparableTime(rawCandles[i].time), currentTimeframe);
-        if (nextBucket !== bucket) break;
-        targetIdx = i;
-        i++;
-      }
+    while (remaining > 0 && nextIdx < rawCandles.length) {
+      targetIdx = lastRawInBucket(nextIdx, currentTimeframe);
+      nextIdx = targetIdx + 1;
       remaining--;
     }
   } else {
@@ -1843,8 +1936,9 @@ function stepReplay(steps) {
   sbTime.textContent = formatStatusTime(replayTimestamp);
   // Position tools only
   if (drawings.some(d => isPosTool(d.tool))) dirty = true;
-  // Idle-only indicator sync: rapid scrubbing never pays for MOR/line rebuilds mid-burst
-  scheduleIndicatorSync(replayTimestamp != null ? 400 : 0);
+  // Idle-only indicator sync: rapid scrubbing never pays for MOR/line rebuilds mid-burst.
+  // When no indicators exist, skip the timer and animation-frame work completely.
+  if (indInst.length || indSeries.size) scheduleIndicatorSync(replayTimestamp != null ? 400 : 0);
   // Defer go-to-latest visibility work
   if (typeof scheduleGoToLatest === 'function') scheduleGoToLatest();
   else updateGoToLatestBtn();
@@ -1855,9 +1949,23 @@ function stepReplay(steps) {
 }
 
 
-document.getElementById('btn-skip-1').addEventListener('click', () => stepReplay(1));
-document.getElementById('btn-skip-5').addEventListener('click', () => stepReplay(5));
+// Coalesce rapid Skip clicks into one update per animation frame.
+let pendingSkipSteps = 0, skipRaf = 0;
+function requestReplaySkip(steps) {
+  pendingSkipSteps += steps;
+  if (skipRaf) return;
+  skipRaf = requestAnimationFrame(() => {
+    skipRaf = 0;
+    const n = pendingSkipSteps;
+    pendingSkipSteps = 0;
+    if (n) stepReplay(n);
+  });
+}
+document.getElementById('btn-skip-1').addEventListener('click', () => requestReplaySkip(1));
+document.getElementById('btn-skip-5').addEventListener('click', () => requestReplaySkip(5));
 document.getElementById('btn-exit-replay').addEventListener('click', () => {
+  pendingSkipSteps = 0;
+  if (skipRaf) { cancelAnimationFrame(skipRaf); skipRaf = 0; }
   pushUndo('exit replay');
   replayTimestamp = null; selectingBarMode = false;
   document.getElementById('btn-select-bar').classList.remove('active');
@@ -4047,11 +4155,33 @@ function render() {
     setDrawCtxPrimary();
   }
 }
+function hasSvgIndicatorContent() {
+  if (!indSeries.size) return false;
+  for (const rt of indSeries.values()) {
+    if (rt.boxes) for (const key in rt.boxes) { const pts = rt.boxes[key].pts; if (pts && pts.length) return true; }
+    if (rt.vp) for (const key in rt.vp) { const d = rt.vp[key].data; if (d && Array.isArray(d.rows) && d.rows.length) return true; }
+  }
+  return false;
+}
+// True only when this pane has an SVG overlay shape that must be redrawn.
+function overlayHasWork(paneId = 0) {
+  const cat = tfCategory();
+  const list = paneId === 1 && pane2 ? pane2.drawings : drawings;
+  if (list && list.length) {
+    for (let i = 0; i < list.length; i++) if (ensureVis(list[i]).vis[cat] !== false) return true;
+  }
+  return paneId === 0 && hasSvgIndicatorContent();
+}
 function renderActiveDrawings(paneId = 0) {
   const svg = dSvg();
-  svg.innerHTML = '';
   if (selectedShapeId !== null && !findShape(selectedShapeId)) deselect();
-  if (!dShown() || !dShown().length) return;
+  const shown = dShown();
+  const hasPreview = !!(currentDrawTool && !isPosTool(currentDrawTool) && drawClicks.length === 1 && activePreview && drawTargetPane === paneId);
+  if (!shown || !shown.length || (!hasPreview && !overlayHasWork(paneId))) {
+    if (svg.firstChild) svg.replaceChildren();
+    return;
+  }
+  svg.replaceChildren();
   const { w: pw, h: ph } = paneSize();
   const W = dContainer().clientWidth, H = dContainer().clientHeight;
   const defs = mk('defs', {}, svg);
@@ -4270,11 +4400,22 @@ function pane2ViewSignature() {
   } catch (e) { return String(pane2.drawings.length); }
 }
 function drawLoop() {
-  const sig1 = viewSignature();
-  const need1 = dirty || sig1 !== lastSig;
+  // Do not compute chart coordinates at all when the overlay is empty.
+  const work1 = dirty || svgOverlay.firstChild || overlayHasWork(0) ||
+    !!(currentDrawTool && activePreview);
+  let sig1 = '', need1 = false;
+  if (work1) {
+    sig1 = viewSignature();
+    need1 = dirty || sig1 !== lastSig;
+  }
 
-  const p2sig = (splitOn && pane2) ? pane2ViewSignature() : '';
-  const need2 = splitOn && pane2 && (dirty || dirty2 || p2sig !== lastPane2Sig);
+  const work2 = !!(splitOn && pane2 && (dirty || dirty2 || pane2.svgOverlay.firstChild ||
+    overlayHasWork(1) || (currentDrawTool && activePreview)));
+  let p2sig = '', need2 = false;
+  if (work2) {
+    p2sig = pane2ViewSignature();
+    need2 = dirty || dirty2 || p2sig !== lastPane2Sig;
+  }
 
   if (need1) {
     lastSig = sig1;
@@ -4332,6 +4473,7 @@ chart.subscribeClick((param) => {
 // Wheel over the price axis zooms the price scale (TradingView behaviour).
 // Shift + wheel scrolls the price scale up / down. Double-click the axis to reset to auto.
 attachPriceScaleWheel(chartContainer, chart, candleSeries, markPriceScaleManual);
+attachSmoothWheel(chartContainer, chart, () => displayLen);
 
 // Dragging the right price axis → manual mode
 chartContainer.addEventListener('mousedown', (e) => {
